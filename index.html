@@ -105,6 +105,7 @@
   function cacheGet(sha) { try { return caches.open("th-hub").then(function (c) { return c.match("/hub-" + sha); }).then(function (r) { return r ? r.text() : null; }); } catch (e) { return Promise.resolve(null); } }
   function cachePut(sha, html) { try { return caches.open("th-hub").then(function (c) { return c.keys().then(function (ks) { return Promise.all(ks.map(function (k) { return c.delete(k); })); }).then(function () { return c.put("/hub-" + sha, new Response(html, {headers: {"Content-Type": "text/html"}})); }); }).catch(function () {}); } catch (e) { return Promise.resolve(); } }
   function start(token) {
+    var hubSha = "";
     msg("Opening your hub…");
     var p = "/repos/" + CFG.owner + "/" + CFG.repo + "/contents/" + CFG.hubPath + "?ref=" + CFG.branch;
     gh(token, p).then(function (r) {
@@ -112,13 +113,14 @@
       if (!r.ok) throw new Error("GitHub answered " + r.status + " for the hub file.");
       return r.json();
     }).then(function (meta) {
+      hubSha = meta.sha;
       return cacheGet(meta.sha).then(function (hit) {
         if (hit) return hit;
         msg("Downloading the latest hub…");
         return gh(token, p, {accept: "application/vnd.github.raw"}).then(function (r) { if (!r.ok) throw new Error("Download failed (" + r.status + ")."); return r.text(); })
           .then(function (html) { cachePut(meta.sha, html); return html; });
       });
-    }).then(function (html) { boot(html, token); })
+    }).then(function (html) { boot(html, token, hubSha); })
       .catch(function (e) {
         if (e && e.relock) return begin("Your saved access expired. Unlock again, or set up with a new token.");
         app.innerHTML = "<h1>Couldn't open the hub</h1><p>" + esc((e && e.message) || String(e)) + '</p><button id="again">Try again</button><button class="link" id="out">Sign out on this device</button>';
@@ -126,8 +128,8 @@
         document.getElementById("out").onclick = function () { del(TK); begin(); };
       });
   }
-  function boot(html, token) {
-    var shim = "<script>(" + bridge.toString() + ")(" + JSON.stringify({cfg: CFG, token: token}) + ");<\/script>";
+  function boot(html, token, hubSha) {
+    var shim = "<script>(" + bridge.toString() + ")(" + JSON.stringify({cfg: CFG, token: token, sha: hubSha}) + ");<\/script>";
     html = html.replace("Sync progress with your Claude account", "Sync progress across your devices")
       .replace('"synced to your Claude account"', '"synced across your devices"');
     var at = html.search(/<head[^>]*>/i);
@@ -216,6 +218,35 @@
     window.addEventListener("pagehide", function () { if (S.pend) flush().catch(function () {}); });
     var db = {doc: function (p) { return /\/progress$/.test(p) ? progressDoc() : fileDoc(p); }};
     window.claude = {use: function (n) { return Promise.resolve(n === "db" ? db : n === "user" ? {id: function () { return Promise.resolve("me"); }} : null); }};
+    /* ---------- new-version check ----------
+       A Home Screen app on an iPad or phone resumes the page it already had and has no reload button, so an open hub
+       would never see an update. Check when the hub comes back on screen, when Sync is pressed, and every 10 minutes;
+       offer the update in a bar (never reload by itself: Alex may be mid-round). */
+    var V = {last: Date.now(), found: null, skip: null, busy: false};
+    function checkVersion(gap) {
+      if (!o.sha || V.busy || document.visibilityState !== "visible" || Date.now() - V.last < gap) return;
+      V.busy = true; V.last = Date.now();
+      call("/contents/" + C.hubPath + "?ref=" + C.branch).then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (j) { if (j && j.sha && j.sha !== o.sha && j.sha !== V.skip) { V.found = j.sha; updateBar(); } })
+        .catch(function () {}).finally(function () { V.busy = false; });
+    }
+    function updateBar() {
+      if (document.getElementById("thUpd")) return;
+      var d = document.createElement("div"); d.id = "thUpd"; d.setAttribute("role", "status");
+      d.style.cssText = "position:fixed;z-index:99999;left:50%;transform:translateX(-50%);bottom:calc(14px + env(safe-area-inset-bottom));display:flex;gap:10px;align-items:center;width:max-content;max-width:calc(100vw - 24px);padding:10px 12px 10px 16px;border-radius:14px;background:#0F7C70;color:#fff;font:600 15px system-ui,-apple-system,sans-serif;box-shadow:0 8px 30px #0006";
+      d.innerHTML = '<span>New hub version ready</span><button id="thUpdGo" style="min-height:44px;padding:0 16px;border:0;border-radius:10px;background:#fff;color:#0F7C70;font:inherit;cursor:pointer">Update</button><button id="thUpdNo" aria-label="Later" title="Later" style="min-width:44px;min-height:44px;border:0;background:none;color:#fff;font:inherit;cursor:pointer">✕</button>';
+      document.body.appendChild(d);
+      document.getElementById("thUpdNo").onclick = function () { V.skip = V.found; d.remove(); };
+      document.getElementById("thUpdGo").onclick = function () {
+        this.disabled = true; this.textContent = "Updating…";
+        var go = function () { location.reload(); }; setTimeout(go, 8000); // progress is also kept on the device, so a failed save never blocks the update
+        Promise.resolve().then(function () { return typeof pushSync === "function" && typeof SYNC !== "undefined" && SYNC.ref ? pushSync() : null; }).then(flush).then(go, go);
+      };
+    }
+    document.addEventListener("visibilitychange", function () { checkVersion(15000); });
+    window.addEventListener("pageshow", function (e) { if (e.persisted) checkVersion(0); });
+    document.addEventListener("click", function (e) { if (e.target.closest && e.target.closest("#syncBtn")) { V.skip = null; checkVersion(0); } });
+    setInterval(function () { checkVersion(600000); }, 60000);
     window.TH_SIGNOUT = function () { try { localStorage.removeItem("th-token"); sessionStorage.removeItem("th-token"); } catch (e) {} location.reload(); };
   }
 
